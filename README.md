@@ -1,6 +1,14 @@
 # CS 236 Operating Systems Lab (IIT Bombay, Spring 2025-26)
 
-This folder has my lab handouts and solutions. Labs 1-3 and 9 are plain C on Linux. The rest are xv6-riscv kernel labs, and their code lives as branches in `xv6-riscv/`.
+This repo has my lab handouts and solutions. Labs 1-3 and 9 are plain C on Linux. The rest are xv6-riscv kernel labs, and their kernel code lives as branches in a separate repo, [cs236-xv6](https://github.com/sushantpadha/cs236-xv6). Clone it into `xv6-riscv/` next to the labs:
+
+```
+git clone https://github.com/sushantpadha/cs236-os-labs.git
+cd cs236-os-labs
+git clone https://github.com/sushantpadha/cs236-xv6.git xv6-riscv
+```
+
+`xv6-riscv/` is in `.gitignore`, so the two repos stay separate.
 
 ## Layout
 
@@ -21,7 +29,7 @@ lab12/  drivers       handout (solution is on branch lab12)
 labquiz4/             q1: xv6 futex patch, q2: rwlock in pthreads
 diy-cfs/              extra CFS scheduler lab (handout made with Claude), tests in test/ (unfinished, branch diy-cfs-1)
 scratch/              small experiments: pthread asm, signals, memory model, nasm hello
-xv6-riscv/            the xv6 git repo, one branch per lab
+xv6-riscv/            clone of cs236-xv6 (not tracked here), one branch per lab
 ```
 
 ## xv6 branches
@@ -32,7 +40,12 @@ Each kernel lab is a branch off `riscv` (upstream). To see a lab's changes:
 git -C xv6-riscv diff riscv lab7
 ```
 
-The branches are `lab4`, `lab5`, `lab6`, `lab7`, `lab8`, `lab8-orig` (untouched lab 8 handout image), `lab8-sol`, `lab10`, `lab11`, `lab12` and `diy-cfs-1`. Some unfinished attempts are in `git stash list`.
+The lab branches are `lab4`, `lab5`, `lab6`, `lab7`, `lab8`, `lab10`, `lab11`, `lab12` and `diy-cfs-1`. The others are:
+
+- `riscv`: upstream xv6 plus `add_syscall.py`. Every lab branches off it.
+- `lab8-orig`: the untouched lab 8 handout image. `lab8-sol` has no commits beyond `riscv`.
+- `stash-lab6`, `stash-lab8-1`, `stash-lab8-2`: old stashes of unfinished attempts, saved as branches.
+- `wip-sudo-chmod`: unfinished chmod and sudo syscalls with fs, sh and ls edits, branched from `lab11`.
 
 `xv6-riscv/add_syscall.py` is a helper that wires a new syscall through `syscall.h`, `syscall.c`, `user.h` and `usys.pl`. Run it with `--dry-run` first.
 
@@ -51,4 +64,3 @@ The Linux labs build with the `Makefile` in each part directory.
 
 - `lab09/task2/` has two versions. `task2.c` uses one mutex and two condition variables. `task2_alt.c` was written two minutes later and uses a queue lock with a spinlock flag for producer state. I did not record which one I submitted.
 - `labquiz4/q1/submitted.patch` is what I submitted. `full-commit.patch` is the full commit from my working repo, including test programs. The two differ in places.
-- `xv6-riscv` is checked out on `lab11` with uncommitted changes (chmod, sudo, and edits to fs, sh and ls) that are on no branch yet.
