@@ -1,0 +1,199 @@
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index df40050..36d2e48 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -121,18 +121,90 @@ uint64 sys_join(void)
+     return join();
+ }
+ 
++struct spinlock ftxlock;
++static int init_ftxlock = 0;
+ 
+ uint64
+ sys_futex_wait(void)
+ {
+-    /* TODO */
++    if (init_ftxlock == 0) {
++        initlock(&ftxlock, "futex"); init_ftxlock=1;
++    }
++
++    uint64 addr;
++    argaddr(0, &addr);
++
++    char buf[sizeof(int)];
++    acquire(&ftxlock);
++    if ( copyin(myproc()->pagetable, &(buf[0]), addr, sizeof(int)) < 0 )
++        panic("copyin (inside futex_wait)");
++    if ( *((int*)(buf)) == 1 )
++        sleep((void *)addr, &ftxlock);
++    release(&ftxlock);
+     return 0;
+ }
+ 
++extern struct proc proc[NPROC];
++
+ uint64
+ sys_futex_wake(void)
+ {
+-    /* TODO */
++    if (init_ftxlock == 0) {
++        initlock(&ftxlock, "futex"); init_ftxlock=1;
++    }
++
++    uint64 addr; int val;
++    argaddr(0, &addr); argint(1, &val);
++
++    acquire(&ftxlock);
++    if (val == 0) { // all
++        wakeup((void *)(addr));
++    }
++    else if (val == 1) { // any one
++        int found = 0;
++        struct proc *p;
++        for (p = proc; p < &proc[NPROC]; p++) {
++            if (p != myproc()) {
++                acquire(&p->lock);
++                if (p->state == SLEEPING && p->chan == ((void *)addr)) {
++                    found = 1; goto __done;
++                }
++                release(&p->lock);
++            }
++        }
++__done:
++        if (found == 1) {
++            p->state = RUNNABLE;
++            release(&p->lock);
++        }
++    }
++    else if (val == 2) { // max prio
++        int found = 0;
++        struct proc *p, *best;
++        for (p = proc; p < &proc[NPROC]; p++) {
++            if (p != myproc()) {
++                acquire(&p->lock);
++                if ((p->state == SLEEPING && p->chan == ((void *)addr))
++                    && ((found==0) || (p->priority > best->priority)) )
++                {
++                    if (found == 1) { release(&best->lock); }       
++                    found = 1;
++                    best = p;
++                }
++                else {
++                    release(&p->lock);
++                }
++            }
++        }
++        if (found == 1) {
++            best->state = RUNNABLE;
++            release(&best->lock);
++        }
++        
++    }
++    else { release(&ftxlock); return -1; }
++    release(&ftxlock);
++
+     return 0;
+ }
+ 
+diff --git a/user/ufutex.c b/user/ufutex.c
+index f4ca025..f89eef2 100644
+--- a/user/ufutex.c
++++ b/user/ufutex.c
+@@ -6,13 +6,27 @@ int lock = 0;      // USE ONLY THIS LOCK
+ int nthreads = 0;
+ 
+ int *thread_order = 0;
++int *pids = 0;
+ 
+ void worker(int *arg)
+ {
+-    /* TODO: setup the worker thread */
+     int tid = *arg;
+     free(arg);
++    
++    futex(&lock, FUTEX_LOCK, 1);
+     printf("[pid %d thread-%d] acquired lock\n", getpid(), tid);
++    
++    int i = 0;
++    while(i < nthreads && thread_order[i] != tid) i++;
++    if (i < nthreads-1) {
++        int nextguy = thread_order[i+1];
++        int nextpid = pids[nextguy];
++        // printf("i am thread-%d and i was idx %d; nextguy=%d, nextpid=%d\n", tid, i, nextguy, nextpid);
++        set_priority(nextpid, 1);
++    }
++
++    futex(&lock, FUTEX_UNLOCK, 3);
++    
+     exit(0);
+ }
+ 
+@@ -58,9 +72,30 @@ int main(int argc, char *argv[])
+     }
+     printf("\n");
+ 
+-    pause(10); // wait for threads to start
++    pids = malloc(sizeof(int) * nthreads);
+ 
++    // initialize lock
++    futex(&lock, FUTEX_LOCK, 1);
++
++    for(int i = 0; i < nthreads; ++i) {
++        // threadid = i; prio = nthreads - thread_order[i];
++        int * tid = malloc(sizeof(int));
++        *tid = i;
++        int tpid = create_thread(worker, tid);
++        pids[i] = tpid;
++        set_priority(tpid, 0);
++    }
++    
++    pause(10); // wait for threads to start
+     printf("[pid %d main] waking thread-%d first\n", getpid(), thread_order[0]);
++    
++    set_priority(pids[thread_order[0]], 1);
++
++    futex(&lock, FUTEX_UNLOCK, 3); // give to top priority
++
++    for (int i = 0; i < nthreads; i++) {
++        join();
++    }
+ 
+     printf("[pid %d main] all threads joined\n", getpid());
+ 
+diff --git a/user/ulib.c b/user/ulib.c
+index 9c8cc7e..f5bb824 100644
+--- a/user/ulib.c
++++ b/user/ulib.c
+@@ -171,6 +171,31 @@ create_thread(void(*fn)(int *), int *arg)
+ 
+ int futex(int *addr, int op, int val)
+ {
+-  /* TODO: implement futex */
++  if (op == FUTEX_LOCK) {
++    if (val == 0) { // spinlock
++      while(__sync_lock_test_and_set(addr, 1) != 0) ;
++      __sync_synchronize();
++      return 0;
++    }
++    else if (val == 1) { // sleeplock
++      while(__sync_lock_test_and_set(addr, 1) != 0) {
++        futex_wait( addr );
++      }
++      __sync_synchronize();
++      return 0;
++    }
++  }
++  else if (op == FUTEX_UNLOCK) {
++    if (val == 0) { // unlock
++      __sync_synchronize();
++      __sync_lock_release(addr);
++      return 0;
++    }
++    else if (val > 0) { // wake
++      __sync_synchronize();
++      __sync_lock_release(addr);
++      return futex_wake( addr, val-1 );
++    }
++  }
+   return -1;
+ }

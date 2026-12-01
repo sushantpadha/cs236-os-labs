@@ -1,0 +1,11 @@
+# Lab 2
+
+1. b. It is S before (suspended waiting for event), and R later (running)
+
+3. a.   i.      8
+        ii.     8
+        iii.    parent may return before
+
+3. c. suspended asnd zombie
+
+thank you :)

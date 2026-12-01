@@ -1,0 +1,751 @@
+From e77f8b826d74e47c206ff9d491d1f517aaa01cee Mon Sep 17 00:00:00 2001
+From: Arghyadip Chakraborty <dev@arghyac.com>
+Date: Wed, 8 Apr 2026 18:54:46 +0530
+Subject: [PATCH] labquiz4-q1
+
+---
+ Makefile         |   7 ++-
+ kernel/defs.h    |   1 +
+ kernel/proc.c    |  28 +++++++++++
+ kernel/proc.h    |   1 +
+ kernel/syscall.c |   8 +++
+ kernel/syscall.h |   4 ++
+ kernel/sysproc.c |  40 +++++++++++++++
+ user/p1a.c       |  70 ++++++++++++++++++++++++++
+ user/p1b.c       | 128 +++++++++++++++++++++++++++++++++++++++++++++++
+ user/p1c.c       | 108 +++++++++++++++++++++++++++++++++++++++
+ user/p1d.c       |  53 ++++++++++++++++++++
+ user/ufutex.c    |  69 +++++++++++++++++++++++++
+ user/ulib.c      |   6 +++
+ user/user.h      |  11 ++++
+ user/usys.pl     |   4 ++
+ 15 files changed, 537 insertions(+), 1 deletion(-)
+ create mode 100644 user/p1a.c
+ create mode 100644 user/p1b.c
+ create mode 100644 user/p1c.c
+ create mode 100644 user/p1d.c
+ create mode 100644 user/ufutex.c
+
+diff --git a/Makefile b/Makefile
+index 53ad6a1..7ebd638 100644
+--- a/Makefile
++++ b/Makefile
+@@ -147,6 +147,11 @@ UPROGS=\
+ 	$U/_dorphan\
+ 	$U/_tc-array\
+ 	$U/_tc-var\
++	$U/_p1a\
++	$U/_p1b\
++	$U/_p1c\
++	$U/_p1d\
++	$U/_ufutex\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+@@ -168,7 +173,7 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
+ 	then echo "-gdb tcp::$(GDBPORT)"; \
+ 	else echo "-s -p $(GDBPORT)"; fi)
+ ifndef CPUS
+-CPUS := 3
++CPUS := 4
+ endif
+ 
+ QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 1eddae7..b328c6d 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -104,6 +104,7 @@ void procdump(void);
+ void update_sz(int tgid, uint64 sz);
+ int clone(uint64 fn, uint64 arg, uint64 stack);
+ int join(void);
++int set_priority(int pid, int priority);
+ 
+ // swtch.S
+ void swtch(struct context *, struct context *);
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 6778703..2047fda 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -15,6 +15,8 @@ struct proc *initproc;
+ int nextpid = 1;
+ struct spinlock pid_lock;
+ 
++int sched_trace = 0;
++
+ extern void forkret(void);
+ static void freeproc(struct proc *p);
+ 
+@@ -119,6 +121,7 @@ found:
+     p->tgid = p->pid;
+     p->state = USED;
+     p->thread_count = 1;
++    p->priority = 0;
+ 
+     // Allocate a trapframe page.
+     if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
+@@ -168,6 +171,7 @@ static void freeproc(struct proc *p)
+     p->killed = 0;
+     p->xstate = 0;
+     p->state = UNUSED;
++    p->priority = 0;
+ }
+ 
+ // Create a user page table for a given process, with no user memory,
+@@ -470,6 +474,12 @@ void scheduler(void)
+                 // before jumping back to us.
+                 p->state = RUNNING;
+                 c->proc = p;
++
++                /* DO NOT MODIFY -- START */
++                if (sched_trace) {
++                    printf("[sched] Scheduling pid %d\n", p->pid);
++                }
++                /* DO NOT MODIFY -- END */
+                 swtch(&c->context, &p->context);
+ 
+                 // Process is done running for now.
+@@ -810,3 +820,21 @@ int join(void)
+         sleep(p, &wait_lock); // DOC: wait-sleep
+     }
+ }
++
++int set_priority(int pid, int priority)
++{
++    if (priority < 0 || 1 < priority) {
++        return -1;
++    }
++
++    struct proc *p;
++    for (p = proc; p < &proc[NPROC]; p++) {
++        if (p->pid == pid) {
++            acquire(&p->lock);
++            p->priority = priority;
++            release(&p->lock);
++            return 0;
++        }
++    }
++    return -1;
++}
+diff --git a/kernel/proc.h b/kernel/proc.h
+index 611ea11..4cbe60d 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -93,6 +93,7 @@ struct proc {
+   int pid;                     // Process ID
+   int tgid;                    // Thread group ID
+   int thread_count;
++  int priority;                // Process/thread priority
+ 
+   // wait_lock must be held when using this:
+   struct proc *parent;         // Parent process
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index fa3078d..f73ccb7 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -103,6 +103,10 @@ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
+ extern uint64 sys_clone(void);
+ extern uint64 sys_join(void);
++extern uint64 sys_futex_wait(void);
++extern uint64 sys_futex_wake(void);
++extern uint64 sys_set_priority(void);
++extern uint64 sys_set_sched_trace(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -130,6 +134,10 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_close]   sys_close,
+ [SYS_clone]   sys_clone,
+ [SYS_join]    sys_join,
++[SYS_futex_wait] sys_futex_wait,
++[SYS_futex_wake] sys_futex_wake,
++[SYS_set_priority] sys_set_priority,
++[SYS_set_sched_trace] sys_set_sched_trace,
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 760334c..2af2a13 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -22,3 +22,7 @@
+ #define SYS_close  21
+ #define SYS_clone  22
+ #define SYS_join   23
++#define SYS_futex_wait      24
++#define SYS_futex_wake      25
++#define SYS_set_priority    26
++#define SYS_set_sched_trace 27
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index f11f5f6..df40050 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -7,6 +7,8 @@
+ #include "proc.h"
+ #include "vm.h"
+ 
++extern int sched_trace;
++
+ uint64 sys_exit(void)
+ {
+     int n;
+@@ -118,3 +120,41 @@ uint64 sys_join(void)
+ {
+     return join();
+ }
++
++
++uint64
++sys_futex_wait(void)
++{
++    /* TODO */
++    return 0;
++}
++
++uint64
++sys_futex_wake(void)
++{
++    /* TODO */
++    return 0;
++}
++
++
++/* DO NOT MODIFY THIS SECTION */
++uint64
++sys_set_priority(void)
++{
++    int pid;
++    int priority;
++    argint(0, &pid);
++    argint(1, &priority);
++
++    return set_priority(pid, priority);
++}
++
++uint64
++sys_set_sched_trace(void)
++{
++    int enable;
++    argint(0, &enable);
++    sched_trace = enable;
++    return 0;
++}
++/* DO NOT MODIFY - END */
+diff --git a/user/p1a.c b/user/p1a.c
+new file mode 100644
+index 0000000..21c792a
+--- /dev/null
++++ b/user/p1a.c
+@@ -0,0 +1,70 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++int lock = 0;
++int VAR = 0;
++int niter = 0;
++
++void increment(int *thread_id)
++{
++    int tid = *thread_id;
++    free(thread_id);
++
++    int step = niter / 4;
++    if (step == 0)
++        step = 1;
++
++    for (int i = 0; i < niter; i++) {
++        futex(&lock, FUTEX_LOCK, 0);
++
++        if (i > 0 && i % step == 0) {
++            printf("[T-%d] %d/%d iterations done\n", tid, i, niter);
++        }
++
++        int tmp;
++        tmp = VAR;
++        tmp -= 5;
++        VAR = tmp;
++
++        tmp = VAR;
++        tmp += 2;
++        VAR = tmp;
++
++        tmp = VAR;
++        tmp += 4;
++        VAR = tmp;
++
++        futex(&lock, FUTEX_UNLOCK, 0);
++    }
++    futex(&lock, FUTEX_LOCK, 0);
++    printf("[T-%d] Finished\n", tid);
++    futex(&lock, FUTEX_UNLOCK, 0);
++
++    exit(0);
++}
++
++int main(int argc, char *argv[])
++{
++    if (argc != 3) {
++        printf("Usage: %s <num_threads> <iterations>\n", argv[0]);
++        exit(1);
++    }
++    int nthreads = atoi(argv[1]);
++    niter = atoi(argv[2]);
++
++    printf("[main] VAR value: %d, nthreads: %d\n", VAR, nthreads);
++
++    for (int i = 0; i < nthreads; i++) {
++        int *thread_id = malloc(sizeof(int));
++        *thread_id = i;
++        create_thread(increment, thread_id);
++    }
++
++    for (int i = 0; i < nthreads; i++) {
++        join();
++    }
++
++    printf("[main] All threads joined, VAR value: %d, expected: %d\n", VAR, nthreads * niter);
++    exit(0);
++}
+diff --git a/user/p1b.c b/user/p1b.c
+new file mode 100644
+index 0000000..fb39a7d
+--- /dev/null
++++ b/user/p1b.c
+@@ -0,0 +1,128 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++int lock = 0;
++int VAR = 0;
++int niter = 0;
++
++void counter_worker(int *arg)
++{
++    int tid = *arg;
++    free(arg);
++
++    int step = niter / 4;
++    if (step == 0)
++        step = 1;
++
++    for (int i = 0; i < niter; i++) {
++        futex(&lock, FUTEX_LOCK, 1);
++
++        if (i > 0 && i % step == 0) {
++            printf("[T-%d] %d/%d iterations done\n", tid, i, niter);
++        }
++
++        int tmp;
++
++        tmp = VAR;
++        tmp -= 5;
++        VAR = tmp;
++
++        tmp = VAR;
++        tmp += 2;
++        VAR = tmp;
++
++        tmp = VAR;
++        tmp += 4;
++        VAR = tmp;
++
++        futex(&lock, FUTEX_UNLOCK, 1);
++    }
++
++    futex(&lock, FUTEX_LOCK, 1);
++    printf("[T-%d] Finished\n", tid);
++    futex(&lock, FUTEX_UNLOCK, 1);
++
++    exit(0);
++}
++
++void sleeplock_worker(int *arg)
++{
++    int tid = *arg;
++    free(arg);
++
++    futex(&lock, FUTEX_LOCK, 1);
++    printf("[pid %d] T-%d started\n", getpid(), tid);
++    futex(&lock, FUTEX_UNLOCK, 1);
++
++    // let all threads start so they contend on the same lock
++    pause(2);
++
++    for (int i=0; i<2; i++) {
++      futex(&lock, FUTEX_LOCK, 1);
++      printf("====== [pid %d] T-%d ACQUIRED LOCK ====== +\n", getpid(), tid);
++  
++      // hold the lock long enough to force others to block
++      pause(8);
++  
++      printf("====== [pid %d] T-%d RELEASING LOCK ===== -\n", getpid(), tid);
++      futex(&lock, FUTEX_UNLOCK, 1);
++  
++      pause(2);
++    }
++
++
++    futex(&lock, FUTEX_LOCK, 1);
++    printf("[pid %d] T-%d exiting\n", getpid(), tid);
++    futex(&lock, FUTEX_UNLOCK, 1);
++
++    exit(0);
++}
++
++int main(int argc, char *argv[])
++{
++    if (argc != 3) {
++        printf("Usage: %s <num_threads> <iterations>\n", argv[0]);
++        exit(1);
++    }
++
++    int nthreads = atoi(argv[1]);
++    niter = atoi(argv[2]);
++
++    printf("[main] === Test A: sleeplock correctness ===\n");
++    printf("[main] initial VAR = %d, nthreads = %d\n", VAR, nthreads);
++
++    for (int i = 0; i < nthreads; i++) {
++        int *thread_id = malloc(sizeof(int));
++        *thread_id = i;
++
++        create_thread(counter_worker, thread_id);
++    }
++
++    for (int i = 0; i < nthreads; i++) {
++        join();
++    }
++
++    printf("[main] all counter threads joined\n");
++    printf("[main] VAR = %d, expected = %d\n\n", VAR, nthreads * niter);
++
++    printf("[main] === Test B: sleeplock scheduling / blocking behavior ===\n");
++    printf("[main] Launching %d threads\n", nthreads);
++
++    set_sched_trace(1);
++
++    for (int i = 0; i < nthreads; i++) {
++        int *thread_id = malloc(sizeof(int));
++        *thread_id = i;
++
++        create_thread(sleeplock_worker, thread_id);
++    }
++
++    for (int i = 0; i < nthreads; i++) {
++        join();
++    }
++    set_sched_trace(0);
++
++    printf("\n[main] all threads joined\n");
++    exit(0);
++}
+\ No newline at end of file
+diff --git a/user/p1c.c b/user/p1c.c
+new file mode 100644
+index 0000000..193f102
+--- /dev/null
++++ b/user/p1c.c
+@@ -0,0 +1,108 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++static int lock = 0;
++
++void worker(int *arg)
++{
++    futex(&lock, FUTEX_LOCK, 1);
++
++    /*
++     * In this test, main controls who gets woken up.
++     * Workers only release after they acquire the lock.
++     *
++     * Main thread is making sure that there are no deadlocks.
++     */
++
++    futex(&lock, FUTEX_UNLOCK, 0);
++    exit(0);
++}
++
++static void
++spawn_workers(int nthreads)
++{
++    for (int i = 0; i < nthreads; i++) {
++        create_thread(worker, 0);
++    }
++}
++
++static void
++join_workers(int nthreads)
++{
++    for (int i = 0; i < nthreads; i++) {
++        join();
++    }
++}
++
++int main(int argc, char *argv[])
++{
++    if (argc != 2) {
++        printf("Usage: %s <num_threads>\n", argv[0]);
++        exit(1);
++    }
++
++    int nthreads = atoi(argv[1]);
++
++    /* Test A */
++    printf("\n=== Test A: wake all waiters ===\n");
++
++    futex(&lock, FUTEX_LOCK, 1);
++    printf("[pid %d main] launching %d threads\n", getpid(), nthreads);
++
++    set_sched_trace(1);
++    spawn_workers(nthreads);
++
++    // Give workers time to block on the lock.
++    pause(5);
++
++    printf("[pid %d main] waking all threads\n", getpid());
++    futex(&lock, FUTEX_UNLOCK, 1);
++
++    printf("[pid %d main] all threads woken\n", getpid());
++
++    /*  All worker threads must have been scheduled once before this.
++
++       The following loop is here to avoid deadlock.
++       In case any workers tried to acquire the lock twice
++       and go to sleep again, main thread needs to wake it
++       up.
++    */
++    for (int i = 0; i < nthreads - 1; i++) {
++        futex(&lock, FUTEX_LOCK, 0);
++        futex(&lock, FUTEX_UNLOCK, 1);
++    }
++
++    join_workers(nthreads);
++    set_sched_trace(0);
++
++    /* Test B */
++    printf("\n=== Test B: wake one waiter at a time ===\n");
++
++    futex(&lock, FUTEX_LOCK, 1);
++    printf("[pid %d main] launching %d threads again\n", getpid(), nthreads);
++
++    set_sched_trace(1);
++    spawn_workers(nthreads);
++
++    // Give workers time to block on the lock.
++    pause(5);
++
++    for (int i = 0; i < nthreads; i++) {
++        printf("[pid %d main] waking one thread\n", getpid());
++        futex(&lock, FUTEX_UNLOCK, 2);
++
++        // let this thread end execution.
++        pause(5);
++
++        // Re-acquire so main remains the one controlling the next wake.
++        if (i != nthreads - 1)
++            futex(&lock, FUTEX_LOCK, 1);
++    }
++
++    join_workers(nthreads);
++    set_sched_trace(0);
++
++    printf("\n[pid %d main] all threads joined\n", getpid());
++    exit(0);
++}
+diff --git a/user/p1d.c b/user/p1d.c
+new file mode 100644
+index 0000000..0ae1ab4
+--- /dev/null
++++ b/user/p1d.c
+@@ -0,0 +1,53 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++int lock = 0;
++
++void worker(int *arg)
++{
++    int tid = *arg;
++    free(arg);
++
++    futex(&lock, FUTEX_LOCK, 1);
++    printf("[thread-%d] woke up and acquired lock!\n", tid);
++    
++    // wake up any one thread based on priority
++    futex(&lock, FUTEX_UNLOCK, 3);
++    exit(0);
++}
++
++int main(int argc, char *argv[])
++{
++    if (argc != 2) {
++        printf("Usage: %s <num_threads>\n", argv[0]);
++        exit(1);
++    }
++
++    int nthreads = atoi(argv[1]);
++
++    futex(&lock, FUTEX_LOCK, 1);
++    printf("[pid %d main] launching %d threads\n", getpid(), nthreads);
++    for (int i = 0; i < nthreads; i++) {
++        printf("[pid %d main] launching thread-%d with priority %d\n", getpid(), i, i % 2);
++
++        int *thread_id = malloc(sizeof(int));
++        *thread_id = i;
++
++        int thread_pid = create_thread(worker, thread_id);
++        set_priority(thread_pid, i % 2);
++    }
++    // wait for all threads to start
++    pause(5);
++
++    // wake up one thread based on priority
++    futex(&lock, FUTEX_UNLOCK, 3);
++
++    for (int i = 0; i < nthreads; i++) {
++        join();
++    }
++
++    printf("[pid %d main] all threads joined\n", getpid());
++
++    exit(0);
++}
+diff --git a/user/ufutex.c b/user/ufutex.c
+new file mode 100644
+index 0000000..f4ca025
+--- /dev/null
++++ b/user/ufutex.c
+@@ -0,0 +1,69 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++int lock = 0;      // USE ONLY THIS LOCK
++int nthreads = 0;
++
++int *thread_order = 0;
++
++void worker(int *arg)
++{
++    /* TODO: setup the worker thread */
++    int tid = *arg;
++    free(arg);
++    printf("[pid %d thread-%d] acquired lock\n", getpid(), tid);
++    exit(0);
++}
++
++int main(int argc, char *argv[])
++{
++    // DO NOT MODIFY THIS SECTION - START ///////////////////////////
++    if (argc < 3) {
++        printf("Usage: %s <nthreads> <thread_order[0]> ... <thread_order[nthreads-1]>\n",
++               argv[0]);
++        exit(1);
++    }
++
++    nthreads = atoi(argv[1]);
++
++    if (nthreads <= 0) {
++        printf("nthreads must be > 0\n");
++        exit(1);
++    }
++
++    if (argc != nthreads + 2) {
++        printf("Usage: %s <nthreads> <thread_order[0]> ... <thread_order[nthreads-1]>\n",
++               argv[0]);
++        exit(1);
++    }
++
++    thread_order = malloc(sizeof(int) * nthreads);
++
++    for (int i = 0; i < nthreads; i++) {
++        int tid = atoi(argv[i + 2]);
++        thread_order[i] = tid;
++    }
++
++    // DO NOT MODIFY - END ///////////////////////////////////
++
++
++    /* TODO: use the following print statements in your implementation */
++    printf("[pid %d main] launching %d threads\n", getpid(), nthreads);
++    printf("[pid %d main] thread order: ", getpid());
++    for (int i = 0; i < nthreads; i++) {
++        printf("%d", thread_order[i]);
++        if (i != nthreads - 1)
++            printf(" ");
++    }
++    printf("\n");
++
++    pause(10); // wait for threads to start
++
++    printf("[pid %d main] waking thread-%d first\n", getpid(), thread_order[0]);
++
++    printf("[pid %d main] all threads joined\n", getpid());
++
++    free(thread_order);
++    exit(0);
++}
+diff --git a/user/ulib.c b/user/ulib.c
+index 20eb353..9c8cc7e 100644
+--- a/user/ulib.c
++++ b/user/ulib.c
+@@ -168,3 +168,9 @@ create_thread(void(*fn)(int *), int *arg)
+   stack -= (uint64)stack % 16;
+   return clone(fn, arg, stack);
+ }
++
++int futex(int *addr, int op, int val)
++{
++  /* TODO: implement futex */
++  return -1;
++}
+diff --git a/user/user.h b/user/user.h
+index d179495..8a22333 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -26,6 +26,10 @@ int pause(int);
+ int uptime(void);
+ int clone(void(*fn)(int *), int *arg, void *stack);
+ int join(void);
++int futex_wait(int *uaddr);
++int futex_wake(int *uaddr, int arg);
++int set_priority(int pid, int priority);
++int set_sched_trace(int enable);
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+@@ -43,6 +47,13 @@ char* sbrk(int);
+ char* sbrklazy(int);
+ int create_thread(void(*fn)(int *), int *arg);
+ 
++enum {
++    FUTEX_LOCK,
++    FUTEX_UNLOCK,
++};
++
++int futex(int *addr, int op, int val);
++
+ // printf.c
+ void fprintf(int, const char*, ...) __attribute__ ((format (printf, 2, 3)));
+ void printf(const char*, ...) __attribute__ ((format (printf, 1, 2)));
+diff --git a/user/usys.pl b/user/usys.pl
+index 28c8946..2365649 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -44,3 +44,7 @@ entry("pause");
+ entry("uptime");
+ entry("clone");
+ entry("join");
++entry("futex_wait");
++entry("futex_wake");
++entry("set_priority");
++entry("set_sched_trace");
+-- 
+2.43.0
+

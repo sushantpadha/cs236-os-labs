@@ -1,0 +1,10 @@
+# build outputs
+*.o
+*.out
+gmon.out
+
+# editor
+.vscode/
+
+# separate repo
+xv6-riscv/

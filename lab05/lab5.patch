@@ -1,0 +1,1415 @@
+diff --git a/Makefile b/Makefile
+index b262c0a..07c9d0b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -145,6 +145,17 @@ UPROGS=\
+ 	$U/_logstress\
+ 	$U/_forphan\
+ 	$U/_dorphan\
++	$U/_p1a\
++	$U/_p1b\
++	$U/_p2a\
++	$U/_p2b\
++	$U/_p2c\
++ 	$U/_p3a\
++ 	$U/_p3b\
++ 	$U/_p3c\
++	$U/_p4a\
++	$U/_p4b\
++	$U/_p4c\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff --git a/add_syscall.py b/add_syscall.py
+new file mode 100755
+index 0000000..c54ec47
+--- /dev/null
++++ b/add_syscall.py
+@@ -0,0 +1,275 @@
++#!/usr/bin/env python3
++"""
++add_syscall.py — Safe xv6 syscall injector
++
++Usage:
++  python3 add_syscall.py "int foo(int x)" [logic_file.c] [--add-k] [--dry-run]
++"""
++
++import sys
++import re
++import os
++import shutil
++
++# ============================================================
++# COLORS
++# ============================================================
++
++class C:
++    RED = "\033[91m"
++    GREEN = "\033[92m"
++    YELLOW = "\033[93m"
++    CYAN = "\033[96m"
++    MAG = "\033[95m"
++    BOLD = "\033[1m"
++    RESET = "\033[0m"
++
++def log(tag, msg, color):
++    print(f"{color}[{tag}]{C.RESET} {msg}")
++
++def info(m): log("INFO", m, C.CYAN)
++def warn(m): log("WARN", m, C.YELLOW)
++def error(m): log("ERR", m, C.RED)
++def ok(m): log("OK", m, C.GREEN)
++def step(m): log("STEP", m, C.MAG)
++
++# ============================================================
++# PATHS
++# ============================================================
++
++PATHS = {
++    "syscall_h":  "kernel/syscall.h",
++    "syscall_c":  "kernel/syscall.c",
++    "sysproc_c":  "kernel/sysproc.c",
++    "defs_h":     "kernel/defs.h",
++    "usys_pl":    "user/usys.pl",
++    "user_h":     "user/user.h",
++}
++
++# ============================================================
++# HELP
++# ============================================================
++
++def print_help():
++    print(f"""{C.BOLD}add_syscall.py{C.RESET}
++
++{C.CYAN}Usage:{C.RESET}
++  python3 add_syscall.py "int foo(int x)" [logic_file.c] [--add-k] [--dry-run]
++
++{C.CYAN}Options:{C.RESET}
++  --add-k     Generate kernel wrapper + k<name> stub
++  --dry-run   Preview only, do not modify files
++""")
++
++# ============================================================
++# UTILITIES
++# ============================================================
++
++def require_xv6_root():
++    missing = [p for p in PATHS.values() if not os.path.exists(p)]
++    if missing:
++        error("Not in xv6 root directory.")
++        for m in missing:
++            print("  missing:", m)
++        sys.exit(1)
++
++def parse_signature(sig):
++    pattern = r"^\s*([\w\s\*]+?)\s+(\w+)\s*\((.*?)\)\s*$"
++    m = re.match(pattern, sig)
++    if not m:
++        return None
++    ret, name, raw = m.groups()
++    args = []
++
++    raw = raw.strip()
++    if raw and raw != "void":
++        for arg in raw.split(","):
++            arg = arg.strip()
++            parts = arg.split()
++            var = parts[-1].strip("*")
++            typ = " ".join(parts[:-1]) + ("*" * parts[-1].count("*"))
++            args.append((typ.strip(), var))
++    return ret.strip(), name, args
++
++def read_lines(path):
++    with open(path) as f:
++        return f.readlines()
++
++def write_lines(path, lines):
++    with open(path, "w") as f:
++        f.writelines(lines)
++
++def backup(path):
++    shutil.copy2(path, path + ".bak")
++
++def already_contains(path, needle):
++    return needle in "".join(read_lines(path))
++
++def next_syscall_index():
++    content = "".join(read_lines(PATHS["syscall_h"]))
++    nums = [int(m.group(1)) for m in re.finditer(r"SYS_\w+\s+(\d+)", content)]
++    return max(nums) + 1 if nums else 1
++
++# ============================================================
++# INSERT HELPERS
++# ============================================================
++
++def insert_after_last_match(lines, prefix, new_line):
++    idx = max((i for i, l in enumerate(lines) if l.startswith(prefix)), default=-1)
++    insert_at = idx + 1
++    lines.insert(insert_at, new_line)
++    return insert_at + 1  # 1-based
++
++def insert_before_token(lines, token, new_line):
++    for i, l in enumerate(lines):
++        if token in l:
++            lines.insert(i, new_line)
++            return i + 1
++    return None
++
++def insert_after_includes(lines, block_lines):
++    idx = 0
++    for i, l in enumerate(lines):
++        if l.startswith("#include"):
++            idx = i + 1
++    for line in reversed(block_lines):
++        lines.insert(idx, line)
++    return idx + 1
++
++# ============================================================
++# MAIN
++# ============================================================
++
++def main():
++    if len(sys.argv) < 2:
++        print_help()
++        sys.exit(0)
++
++    require_xv6_root()
++
++    signature = sys.argv[1]
++    add_k = "--add-k" in sys.argv
++    dry = "--dry-run" in sys.argv
++
++    logic_file = "sysproc.c"
++    for arg in sys.argv[2:]:
++        if arg.endswith(".c"):
++            logic_file = arg
++
++    parsed = parse_signature(signature)
++    if not parsed:
++        error("Invalid function signature.")
++        sys.exit(1)
++
++    ret, name, args = parsed
++    idx = next_syscall_index()
++
++    step(f"Preparing syscall '{name}' (index {idx})")
++
++    planned = []
++    summary = []
++
++    # --------------------------------------------------------
++    # syscall.h
++    # --------------------------------------------------------
++
++    define_line = f"#define SYS_{name} {idx}\n"
++
++    if already_contains(PATHS["syscall_h"], define_line):
++        warn("SYS define already exists — skipping.")
++    else:
++        planned.append(f"Append '{define_line.strip()}' to kernel/syscall.h")
++
++    # --------------------------------------------------------
++    # syscall.c duplicate check
++    # --------------------------------------------------------
++
++    if already_contains(PATHS["syscall_c"], f"sys_{name}"):
++        error("syscall already appears in syscall.c — aborting.")
++        sys.exit(1)
++
++    planned.append("Add extern declaration to kernel/syscall.c")
++    planned.append("Add dispatch table entry to kernel/syscall.c")
++    planned.append("Add entry to user/usys.pl")
++    planned.append("Add prototype to user/user.h")
++
++    if add_k:
++        planned.append(f"Add sys_{name} wrapper to kernel/sysproc.c")
++        planned.append(f"Add k{name} stub to kernel/{logic_file}")
++        planned.append("Add prototype to kernel/defs.h")
++    else:
++        planned.append(f"Add sys_{name} stub to kernel/{logic_file}")
++
++    print(f"\n{C.BOLD}Planned changes:{C.RESET}")
++    for p in planned:
++        print("  •", p)
++
++    if dry:
++        warn("Dry run — no files modified.")
++        sys.exit(0)
++
++    confirm = input("\nApply changes? [y/N] ").lower()
++    if confirm != "y":
++        warn("Aborted.")
++        sys.exit(0)
++
++    try:
++        # ---------------- syscall.h ----------------
++        lines = read_lines(PATHS["syscall_h"])
++        if not already_contains(PATHS["syscall_h"], define_line):
++            backup(PATHS["syscall_h"])
++            lines.append(define_line)
++            write_lines(PATHS["syscall_h"], lines)
++            summary.append(f"{PATHS['syscall_h']}:{len(lines)}")
++
++        # ---------------- syscall.c ----------------
++        backup(PATHS["syscall_c"])
++        lines = read_lines(PATHS["syscall_c"])
++
++        line1 = insert_after_last_match(
++            lines,
++            "extern uint64 sys_",
++            f"extern uint64 sys_{name}(void);\n"
++        )
++        summary.append(f"{PATHS['syscall_c']}:{line1}")
++
++        line2 = insert_before_token(
++            lines,
++            "};",
++            f"[SYS_{name}]   sys_{name},\n"
++        )
++        summary.append(f"{PATHS['syscall_c']}:{line2}")
++
++        write_lines(PATHS["syscall_c"], lines)
++
++        # ---------------- usys.pl ----------------
++        backup(PATHS["usys_pl"])
++        with open(PATHS["usys_pl"], "a") as f:
++            f.write(f'entry("{name}");\n')
++        summary.append(f"{PATHS['usys_pl']}:(end)")
++
++        # ---------------- user.h ----------------
++        backup(PATHS["user_h"])
++        lines = read_lines(PATHS["user_h"])
++        insert_at = len(lines)
++        lines.insert(insert_at, f"{signature};\n")
++        write_lines(PATHS["user_h"], lines)
++        summary.append(f"{PATHS['user_h']}:{insert_at+1}")
++
++        ok("Syscall added successfully.")
++
++    except Exception as e:
++        error("Failure detected. Restoring backups...")
++        for p in PATHS.values():
++            if os.path.exists(p + ".bak"):
++                shutil.move(p + ".bak", p)
++        raise e
++
++    print(f"\n{C.BOLD}File changes:{C.RESET}")
++    for s in summary:
++        print("  ", s)
++
++# ============================================================
++
++if __name__ == "__main__":
++    main()
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 122d9ca..7d52e4f 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -101,6 +101,7 @@ void            yield(void);
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
+ void            procdump(void);
++int             kpte_valid(uint64);
+ 
+ // swtch.S
+ void            swtch(struct context*, struct context*);
+@@ -183,3 +184,8 @@ void            virtio_disk_intr(void);
+ 
+ // number of elements in fixed-size array
+ #define NELEM(x) (sizeof(x)/sizeof((x)[0]))
++
++// sysproc.c
++uint64 kgetpasize();
++
++uint64 kkva_to_pa(uint64);
+diff --git a/kernel/exec.c b/kernel/exec.c
+index 08bfbe8..e2c9328 100644
+--- a/kernel/exec.c
++++ b/kernel/exec.c
+@@ -133,6 +133,8 @@ kexec(char *path, char **argv)
+   p->sz = sz;
+   p->trapframe->epc = elf.entry;  // initial program counter = ulib.c:start()
+   p->trapframe->sp = sp; // initial stack pointer
++  // task 3c
++  p->pfcount = 0;
+   proc_freepagetable(oldpagetable, oldsz);
+ 
+   return argc; // this ends up in a0, the first argument to main(argc, argv)
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 22a5401..396f5f1 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -26,6 +26,12 @@ extern char trampoline[]; // trampoline.S
+ // must be acquired before any p->lock.
+ struct spinlock wait_lock;
+ 
++int
++kpte_valid(uint64 va)
++{
++  return ismapped(myproc()->pagetable, va);
++}
++
+ // Allocate a page for each process's kernel stack.
+ // Map it high in memory, followed by an invalid
+ // guard page.
+@@ -132,6 +138,14 @@ found:
+     return 0;
+   }
+ 
++  // task 4c alloc a steroid frame
++  if((p->steroid = (struct steroid *)kalloc()) == 0) {
++    freeproc(p);
++    release(&p->lock);
++    return 0;
++  }
++  p->steroid->pid = p->pid;
++
+   // An empty user page table.
+   p->pagetable = proc_pagetable(p);
+   if(p->pagetable == 0){
+@@ -158,6 +172,10 @@ freeproc(struct proc *p)
+   if(p->trapframe)
+     kfree((void*)p->trapframe);
+   p->trapframe = 0;
++  // task 4c
++  if(p->steroid)
++    kfree((void*)p->steroid);
++  p->steroid = 0;
+   if(p->pagetable)
+     proc_freepagetable(p->pagetable, p->sz);
+   p->pagetable = 0;
+@@ -202,6 +220,15 @@ proc_pagetable(struct proc *p)
+     return 0;
+   }
+ 
++  if(mappages(pagetable, TRAPFRAME-PGSIZE, PGSIZE,
++                (uint64)(p->steroid), PTE_R | PTE_U) < 0) {
++    uvmunmap(pagetable, TRAMPOLINE, 1, 0);
++    uvmunmap(pagetable, TRAPFRAME, 1, 0);
++    // ! uvmfree does NOT teach beyond va=sz when freeing
++    uvmfree(pagetable, 0);
++    return 0;
++  }
++
+   return pagetable;
+ }
+ 
+@@ -212,6 +239,7 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
+ {
+   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
+   uvmunmap(pagetable, TRAPFRAME, 1, 0);
++  uvmunmap(pagetable, TRAPFRAME-PGSIZE, 1, 0); // task 4c gotta make sure to free it
+   uvmfree(pagetable, sz);
+ }
+ 
+@@ -241,7 +269,7 @@ growproc(int n)
+ 
+   sz = p->sz;
+   if(n > 0){
+-    if(sz + n > TRAPFRAME) {
++    if(sz + n > TRAPFRAME-PGSIZE) { // task 4c this is the NEW write boundary
+       return -1;
+     }
+     if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..a97f165 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -79,6 +79,11 @@ struct trapframe {
+   /* 280 */ uint64 t6;
+ };
+ 
++// task 4c steriod
++struct steroid {
++    uint64 pid;
++};
++
+ enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
+ 
+ // Per-process state
+@@ -104,4 +109,7 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++
++  uint64 pfcount;               // task 3c page fault count
++  struct steroid* steroid;      // task 4c the steroids page
+ };
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 076d965..2026a30 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -101,6 +101,15 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_pte_valid(void);
++extern uint64 sys_get_pteflags(void);
++extern uint64 sys_print_pgdirs(void);
++extern uint64 sys_va_to_pte(void);
++extern uint64 sys_va_to_pa(void);
++extern uint64 sys_getvasize(void);
++extern uint64 sys_getpasize(void);
++extern uint64 sys_getlazyfaults(void);
++extern uint64 sys_kva_to_pa(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,6 +135,15 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_pte_valid] sys_pte_valid,
++[SYS_get_pteflags] sys_get_pteflags,
++[SYS_print_pgdirs] sys_print_pgdirs,
++[SYS_va_to_pte] sys_va_to_pte,
++[SYS_va_to_pa] sys_va_to_pa,
++[SYS_getvasize]   sys_getvasize,
++[SYS_getpasize]   sys_getpasize,
++[SYS_getlazyfaults]   sys_getlazyfaults,
++[SYS_kva_to_pa]   sys_kva_to_pa,
+ };
+ 
+ void
+diff --git a/kernel/syscall.c.bak b/kernel/syscall.c.bak
+new file mode 100644
+index 0000000..2026a30
+--- /dev/null
++++ b/kernel/syscall.c.bak
+@@ -0,0 +1,165 @@
++#include "types.h"
++#include "param.h"
++#include "memlayout.h"
++#include "riscv.h"
++#include "spinlock.h"
++#include "proc.h"
++#include "syscall.h"
++#include "defs.h"
++
++// Fetch the uint64 at addr from the current process.
++int
++fetchaddr(uint64 addr, uint64 *ip)
++{
++  struct proc *p = myproc();
++  if(addr >= p->sz || addr+sizeof(uint64) > p->sz) // both tests needed, in case of overflow
++    return -1;
++  if(copyin(p->pagetable, (char *)ip, addr, sizeof(*ip)) != 0)
++    return -1;
++  return 0;
++}
++
++// Fetch the nul-terminated string at addr from the current process.
++// Returns length of string, not including nul, or -1 for error.
++int
++fetchstr(uint64 addr, char *buf, int max)
++{
++  struct proc *p = myproc();
++  if(copyinstr(p->pagetable, buf, addr, max) < 0)
++    return -1;
++  return strlen(buf);
++}
++
++static uint64
++argraw(int n)
++{
++  struct proc *p = myproc();
++  switch (n) {
++  case 0:
++    return p->trapframe->a0;
++  case 1:
++    return p->trapframe->a1;
++  case 2:
++    return p->trapframe->a2;
++  case 3:
++    return p->trapframe->a3;
++  case 4:
++    return p->trapframe->a4;
++  case 5:
++    return p->trapframe->a5;
++  }
++  panic("argraw");
++  return -1;
++}
++
++// Fetch the nth 32-bit system call argument.
++void
++argint(int n, int *ip)
++{
++  *ip = argraw(n);
++}
++
++// Retrieve an argument as a pointer.
++// Doesn't check for legality, since
++// copyin/copyout will do that.
++void
++argaddr(int n, uint64 *ip)
++{
++  *ip = argraw(n);
++}
++
++// Fetch the nth word-sized system call argument as a null-terminated string.
++// Copies into buf, at most max.
++// Returns string length if OK (including nul), -1 if error.
++int
++argstr(int n, char *buf, int max)
++{
++  uint64 addr;
++  argaddr(n, &addr);
++  return fetchstr(addr, buf, max);
++}
++
++// Prototypes for the functions that handle system calls.
++extern uint64 sys_fork(void);
++extern uint64 sys_exit(void);
++extern uint64 sys_wait(void);
++extern uint64 sys_pipe(void);
++extern uint64 sys_read(void);
++extern uint64 sys_kill(void);
++extern uint64 sys_exec(void);
++extern uint64 sys_fstat(void);
++extern uint64 sys_chdir(void);
++extern uint64 sys_dup(void);
++extern uint64 sys_getpid(void);
++extern uint64 sys_sbrk(void);
++extern uint64 sys_pause(void);
++extern uint64 sys_uptime(void);
++extern uint64 sys_open(void);
++extern uint64 sys_write(void);
++extern uint64 sys_mknod(void);
++extern uint64 sys_unlink(void);
++extern uint64 sys_link(void);
++extern uint64 sys_mkdir(void);
++extern uint64 sys_close(void);
++extern uint64 sys_pte_valid(void);
++extern uint64 sys_get_pteflags(void);
++extern uint64 sys_print_pgdirs(void);
++extern uint64 sys_va_to_pte(void);
++extern uint64 sys_va_to_pa(void);
++extern uint64 sys_getvasize(void);
++extern uint64 sys_getpasize(void);
++extern uint64 sys_getlazyfaults(void);
++extern uint64 sys_kva_to_pa(void);
++
++// An array mapping syscall numbers from syscall.h
++// to the function that handles the system call.
++static uint64 (*syscalls[])(void) = {
++[SYS_fork]    sys_fork,
++[SYS_exit]    sys_exit,
++[SYS_wait]    sys_wait,
++[SYS_pipe]    sys_pipe,
++[SYS_read]    sys_read,
++[SYS_kill]    sys_kill,
++[SYS_exec]    sys_exec,
++[SYS_fstat]   sys_fstat,
++[SYS_chdir]   sys_chdir,
++[SYS_dup]     sys_dup,
++[SYS_getpid]  sys_getpid,
++[SYS_sbrk]    sys_sbrk,
++[SYS_pause]   sys_pause,
++[SYS_uptime]  sys_uptime,
++[SYS_open]    sys_open,
++[SYS_write]   sys_write,
++[SYS_mknod]   sys_mknod,
++[SYS_unlink]  sys_unlink,
++[SYS_link]    sys_link,
++[SYS_mkdir]   sys_mkdir,
++[SYS_close]   sys_close,
++[SYS_pte_valid] sys_pte_valid,
++[SYS_get_pteflags] sys_get_pteflags,
++[SYS_print_pgdirs] sys_print_pgdirs,
++[SYS_va_to_pte] sys_va_to_pte,
++[SYS_va_to_pa] sys_va_to_pa,
++[SYS_getvasize]   sys_getvasize,
++[SYS_getpasize]   sys_getpasize,
++[SYS_getlazyfaults]   sys_getlazyfaults,
++[SYS_kva_to_pa]   sys_kva_to_pa,
++};
++
++void
++syscall(void)
++{
++  int num;
++  struct proc *p = myproc();
++
++  num = p->trapframe->a7;
++  if(num > 0 && num < NELEM(syscalls) && syscalls[num]) {
++    // Use num to lookup the system call function for num, call it,
++    // and store its return value in p->trapframe->a0
++    p->trapframe->a0 = syscalls[num]();
++  } else {
++    printf("%d %s: unknown sys call %d\n",
++            p->pid, p->name, num);
++    p->trapframe->a0 = -1;
++  }
++}
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 3dd926d..5a55beb 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,12 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_pte_valid  22
++#define SYS_get_pteflags 23
++#define SYS_print_pgdirs 24
++#define SYS_va_to_pte 25
++#define SYS_va_to_pa 26
++#define SYS_getvasize 27
++#define SYS_getpasize 28
++#define SYS_getlazyfaults 29
++#define SYS_kva_to_pa 30
+diff --git a/kernel/syscall.h.bak b/kernel/syscall.h.bak
+new file mode 100644
+index 0000000..5a55beb
+--- /dev/null
++++ b/kernel/syscall.h.bak
+@@ -0,0 +1,31 @@
++// System call numbers
++#define SYS_fork    1
++#define SYS_exit    2
++#define SYS_wait    3
++#define SYS_pipe    4
++#define SYS_read    5
++#define SYS_kill    6
++#define SYS_exec    7
++#define SYS_fstat   8
++#define SYS_chdir   9
++#define SYS_dup    10
++#define SYS_getpid 11
++#define SYS_sbrk   12
++#define SYS_pause  13
++#define SYS_uptime 14
++#define SYS_open   15
++#define SYS_write  16
++#define SYS_mknod  17
++#define SYS_unlink 18
++#define SYS_link   19
++#define SYS_mkdir  20
++#define SYS_close  21
++#define SYS_pte_valid  22
++#define SYS_get_pteflags 23
++#define SYS_print_pgdirs 24
++#define SYS_va_to_pte 25
++#define SYS_va_to_pa 26
++#define SYS_getvasize 27
++#define SYS_getpasize 28
++#define SYS_getlazyfaults 29
++#define SYS_kva_to_pa 30
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 419e727..4f42406 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -7,6 +7,61 @@
+ #include "proc.h"
+ #include "vm.h"
+ 
++
++// syscall wrapper for kva_to_pa
++uint64
++sys_kva_to_pa(void)
++{
++  uint64 va;
++  argaddr(0, (uint64*)&va);
++  return kkva_to_pa(va);
++}
++
++// Added by add_syscall.py
++uint64
++sys_getlazyfaults(void)
++{
++  return myproc()->pfcount;
++}
++
++uint64
++sys_getpasize(void)
++{
++  uint64 sz = myproc()->sz;
++  pagetable_t pgtbl = myproc()->pagetable;
++  int count = 0;
++  for(int i = 0; i < sz; i+=PGSIZE) {
++    if (ismapped(pgtbl, i)) count++;
++  }
++  return count * PGSIZE;
++}
++
++uint64
++sys_getvasize(void)
++{
++    return myproc()->sz;
++}
++
++uint64
++sys_get_pteflags(void)
++{
++  uint64 v; argaddr(0, &v);
++  pte_t *pp = walk(myproc()->pagetable, v, 0);
++  /// i am done with making k* functions for readability it is what itis
++  if (pp==0) return -1;
++  pte_t p = *pp;
++  printf("VA: %p -> R:%d W:%d X:%d U:%d\n", (void*)p, (p&PTE_R)>0, (p&PTE_W)>0, (p&PTE_X)>0, (p&PTE_U)>0);
++  return 0;
++}
++
++uint64
++sys_pte_valid(void)
++{
++  uint64 p;
++  argaddr(0, &p);
++  return (uint64)kpte_valid(p);
++}
++
+ uint64
+ sys_exit(void)
+ {
+diff --git a/kernel/vm.c b/kernel/vm.c
+index 28f4248..e69db7b 100644
+--- a/kernel/vm.c
++++ b/kernel/vm.c
+@@ -8,6 +8,7 @@
+ #include "proc.h"
+ #include "fs.h"
+ 
++
+ /*
+  * the kernel's page table.
+  */
+@@ -17,6 +18,51 @@ extern char etext[];  // kernel.ld sets this to end of kernel code.
+ 
+ extern char trampoline[]; // trampoline.S
+ 
++uint64
++kkva_to_pa(uint64 va)
++{
++  pte_t* pte = walk(kernel_pagetable, va, 0);
++  if (pte == 0 || *pte == 0) return -1;
++  return PTE2PA(*pte);
++}
++
++uint64
++sys_va_to_pa(void)
++{
++  uint64 va; argaddr(0, &va);
++//   printf("recieved %p\n\n", (void*)va);
++  pte_t *pte = walk(myproc()->pagetable, va, 0);
++
++//   printf("(sys_va_to_pa) pte: %p\n\n", (void*)(*pte));
++
++  if (pte == 0) return -1;
++
++  uint64 pa = PTE2PA(*pte);
++
++  return (pa==0 ? -1 : pa);
++}
++
++uint64
++sys_va_to_pte(void)
++{
++  uint64 va; argaddr(0, &va);
++  pte_t * pte = walk(myproc()->pagetable, va, 0);
++  if (pte == 0) return -1;
++  return (uint64)(*pte);
++}
++
++uint64
++sys_print_pgdirs(void)
++{
++  // alternativelt: myproc()->trapframe->kernel_satp is written to as well for switching, used by trampoline
++  printf("K : %p\n", (void*)kernel_pagetable);
++  printf("U : %p\n", (void*)myproc()->pagetable);
++  printf("R : %p\n", (void*)(r_satp() << 12));
++  return 0;
++}
++
++// -------------------------------------------------------------------------------------------------------
++
+ // Make a direct-map page table for the kernel.
+ pagetable_t
+ kvmmake(void)
+@@ -455,6 +501,8 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
+   uint64 mem;
+   struct proc *p = myproc();
+ 
++  p->pfcount++; // task 3c
++
+   if (va >= p->sz)
+     return 0;
+   va = PGROUNDDOWN(va);
+diff --git a/user/p1a.c b/user/p1a.c
+new file mode 100644
+index 0000000..6e7db1f
+--- /dev/null
++++ b/user/p1a.c
+@@ -0,0 +1,25 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++/*
++ * This program tests whether a virtual address has
++ * a valid page table entry in the current process.
++ */
++
++int main(int argc, char *argv[])
++{
++       int local_var = 10;
++
++       uint64 mapped_va = (uint64)&local_var; // A known mapped user virtual address
++       uint64 unmapped_va = 0x100000000ULL;   // Some random address that has not been used yet
++
++       printf("VA: %p valid: %d\n",
++              (void *)mapped_va,
++              pte_valid(mapped_va));
++
++       printf("VA: %p valid: %d\n",
++              (void *)unmapped_va,
++              pte_valid(unmapped_va));
++
++       exit(0);
++}
+diff --git a/user/p1b.c b/user/p1b.c
+new file mode 100644
+index 0000000..4ce1e8b
+--- /dev/null
++++ b/user/p1b.c
+@@ -0,0 +1,44 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++/* Global variables */
++int global_init = 100;
++const int global_const = 500;
++
++#define PGSIZE 4096 // bytes per page
++#define MAXVA (1L << (9 + 9 + 9 + 12 - 1))
++#define TRAMPOLINE (MAXVA - PGSIZE)
++
++int main(int argc, char *argv[])
++{
++  int stack_var = 42; // Stack variable
++
++  char *heap_ptr = sbrk(4096); // Heap allocation
++
++  uint64 text_va = (uint64)&main;
++  uint64 stack_va = (uint64)&stack_var;
++  uint64 heap_va = (uint64)heap_ptr;
++  uint64 global_va = (uint64)&global_init;
++  uint64 const_va = (uint64)&global_const;
++  uint64 tramp_va = TRAMPOLINE;
++
++  // ========= TEXT (Code Segment) =========
++  get_pteflags(text_va);
++
++  // ========= STACK Segment =========
++  get_pteflags(stack_va);
++
++  // ========= HEAP Segment =========
++  get_pteflags(heap_va);
++
++  // ========= Global Variable =========
++  get_pteflags(global_va);
++
++  // ========= Constant Variable =========
++  get_pteflags(const_va);
++
++  // ========= TRAMPOLINE Segment =========
++  get_pteflags(tramp_va);
++  
++  exit(0);
++}
+diff --git a/user/p2a.c b/user/p2a.c
+new file mode 100644
+index 0000000..7662b76
+--- /dev/null
++++ b/user/p2a.c
+@@ -0,0 +1,24 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++/*
++ * Lab: Where are my pagetables?
++ *
++ * This program invokes the system call print_pgdirs(),
++ * which prints:
++ *   1. The physical address of the Kernel root page table
++ *   2. The physical address of the User root page table
++ *      of the current process
++ *   3. The current value of the satp register
++ *
++ */
++
++int
++main(int argc, char *argv[])
++{
++
++    // Invoke system call
++    print_pgdirs();
++
++    exit(0);
++}
+\ No newline at end of file
+diff --git a/user/p2b.c b/user/p2b.c
+new file mode 100644
+index 0000000..83529ca
+--- /dev/null
++++ b/user/p2b.c
+@@ -0,0 +1,40 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++int main(int argc, char *argv[])
++{
++    char *var = (char *)sbrk(8192); // Allocate 8192 bytes (2 pages)
++
++    uint64 user_va1, user_va2, user_va3;
++    uint64 user_pa1, user_pa2, user_pa3;
++    // Implement the logic for pte accordingly
++    uint64 user_pte1, user_pte2, user_pte3;
++
++    // Virtual address of a user-space variable
++    user_va1 = (uint64)var;
++    user_va2 = (uint64)(var + 1);
++    user_va3 = (uint64)(var + 4096);
++
++    // Translate user virtual address to physical address
++    user_pa1 = va_to_pa(user_va1);
++    user_pa2 = va_to_pa(user_va2);
++    user_pa3 = va_to_pa(user_va3);
++
++    user_pte1 = va_to_pte(user_va1);
++    user_pte2 = va_to_pte(user_va2);
++    user_pte3 = va_to_pte(user_va3);
++
++    printf("User VA  : %p\n", (void *)user_va1);
++    printf("User PA  : %p\n", (void *)user_pa1);
++    printf("User Pte : %p\n", (void *)user_pte1);
++    printf("---\n");
++    printf("User VA  : %p\n", (void *)user_va2);
++    printf("User PA  : %p\n", (void *)user_pa2);
++    printf("User Pte : %p\n", (void *)user_pte2);
++    printf("---\n");
++    printf("User VA  : %p\n", (void *)user_va3);
++    printf("User PA  : %p\n", (void *)user_pa3);
++    printf("User Pte : %p\n", (void *)user_pte3);
++
++    exit(0);
++}
+diff --git a/user/p2c.c b/user/p2c.c
+new file mode 100644
+index 0000000..b60b663
+--- /dev/null
++++ b/user/p2c.c
+@@ -0,0 +1,24 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++int main(int argc, char *argv[])
++{
++  int x = 42; // magic
++
++  if (fork() == 0) {
++    printf("Child----\n");
++    printf("User VA  : %p\n", (void *)(&x));
++    printf("User PA  : %p\n", (void *)(va_to_pa((uint64)(&x))));
++    exit(0);
++  }
++  else {
++    int st;
++    wait(&st);
++    printf("Parent----\n");
++    printf("User VA  : %p\n", (void *)(&x));
++    printf("User PA  : %p\n", (void *)(va_to_pa((uint64)(&x))));
++    exit(0);
++  }
++  
++  exit(0);
++}
+diff --git a/user/p3a.c b/user/p3a.c
+new file mode 100644
+index 0000000..32192f1
+--- /dev/null
++++ b/user/p3a.c
+@@ -0,0 +1,25 @@
++#include "kernel/types.h"
++#include "user/user.h"
++#include "kernel/vm.h"
++
++int
++main(int argc, char *argv[])
++{
++  int vasize = getvasize();
++  printf("---------------SBRK LAZY:---------------\n");
++  printf("Virtual memory size before sbrk lazy : %d bytes\n", vasize);
++  printf("Allocating 4096 bytes lazily...\n");
++  sys_sbrk(4096 , SBRK_LAZY);
++  vasize = getvasize();
++  printf("Virtual memory size after sbrk lazy: %d bytes\n\n", vasize);
++
++  printf("---------------SBRK EAGER:---------------\n");
++  vasize = getvasize();
++  printf("Virtual memory size before sbrk eager: %d bytes\n", vasize);
++  printf("Allocating 4096 bytes eagerly...\n");
++  sys_sbrk(4096 , SBRK_EAGER);
++  vasize = getvasize();
++  printf("Virtual memory size after sbrk eager: %d bytes\n", vasize);
++
++  exit(0);
++}
+diff --git a/user/p3b.c b/user/p3b.c
+new file mode 100644
+index 0000000..266f8e3
+--- /dev/null
++++ b/user/p3b.c
+@@ -0,0 +1,32 @@
++#include "kernel/types.h"
++#include "user/user.h"
++#include "kernel/vm.h"
++
++int main(int argc, char *argv[])
++{
++    printf("----------------SBRK LAZY:----------------\n");
++    int pasize = getpasize();
++    printf("Physical memory size before: %d bytes\n", pasize);
++    int vasize = getvasize();
++    printf("Virtual memory size before: %d bytes\n\n", vasize);
++    printf("Allocating 4096 bytes lazily...\n");
++    sys_sbrk(4096, SBRK_LAZY);
++    pasize = getpasize();
++    printf("Physical memory size after: %d bytes\n", pasize);
++    vasize = getvasize();
++    printf("Virtual memory size after: %d bytes\n\n", vasize);
++
++    printf("----------------SBRK EAGER:---------------\n");
++    pasize = getpasize();
++    printf("Physical memory size before: %d bytes\n", pasize);
++    vasize = getvasize();
++    printf("Virtual memory size before: %d bytes\n\n", vasize);
++    printf("Allocating 4096 bytes eagerly...\n");
++    sys_sbrk(4096, SBRK_EAGER);
++    pasize = getpasize();
++    printf("Physical memory size after: %d bytes\n", pasize);
++    vasize = getvasize();
++    printf("Virtual memory size after: %d bytes\n\n", vasize);
++
++    exit(0);
++}
+diff --git a/user/p3c.c b/user/p3c.c
+new file mode 100644
+index 0000000..2d5087e
+--- /dev/null
++++ b/user/p3c.c
+@@ -0,0 +1,27 @@
++#include "kernel/types.h"
++#include "user/user.h"
++#include "kernel/vm.h"
++
++#define PGSIZE 4096
++
++int main(int argc, char *argv[]) 
++{
++    printf("Page faults Before sbrk: %d\n", getlazyfaults());
++    uint64 va_size = getvasize();
++    printf("Virtual address space size before sbrk lazy: %ld bytes\n\n", va_size);
++
++    char *p = sys_sbrk(PGSIZE * 5 , SBRK_LAZY);
++    printf("Allocating 5 pages lazily where each page is of size %d bytes...\n", PGSIZE);
++    va_size = getvasize();
++    printf("Virtual address space size after sbrk lazy: %ld bytes\n\n", va_size);
++
++    for(int i = 0; i < PGSIZE * 5; i += PGSIZE){
++        p[i] = 1;
++        printf("Touched page at virtual address: %p\n", (void *)(p + i));
++        printf("Page faults after touching page %d: %d\n", i/PGSIZE, getlazyfaults());
++        printf("PA size after each page touch: %ld bytes\n\n", getpasize());
++    }
++
++    printf("Total Page faults After touching pages: %d\n", getlazyfaults());
++    exit(0);
++}
+diff --git a/user/p4a.c b/user/p4a.c
+new file mode 100644
+index 0000000..5b63da1
+--- /dev/null
++++ b/user/p4a.c
+@@ -0,0 +1,15 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++#define PGSIZE 4096 // bytes per page
++#define MAXVA (1L << (9 + 9 + 9 + 12 - 1))
++#define TRAMPOLINE (MAXVA - PGSIZE)
++
++int main(int argc, char *argv[])
++{
++    uint64 va = TRAMPOLINE;
++    printf("Trampoline virtual address : %p\n", (void*)va);
++    printf("Trampoline physical address (va_to_pa): %p\n", (void*)va_to_pa(va));
++
++    exit(0);
++}
+diff --git a/user/p4b.c b/user/p4b.c
+new file mode 100644
+index 0000000..1d20c90
+--- /dev/null
++++ b/user/p4b.c
+@@ -0,0 +1,34 @@
++#include "kernel/types.h"
++#include "user/user.h"
++#include "kernel/memlayout.h"
++
++#define PGSIZE 4096  // bytes per page
++#define MAXVA (1L << (9 + 9 + 9 + 12 - 1))
++
++int main(int argc, char* argv[]) 
++{
++    uint64 kernbase = KERNBASE;
++    uint64 maxva = MAXVA;
++
++    printf("VA TO PA for 10 pages starting from KERNBASE:\n");
++    printf("Kernel virtual address => physical address\n");
++    for (uint64 addr = kernbase; addr < kernbase + 10 * PGSIZE; addr += PGSIZE){
++        uint64 pa = kva_to_pa(addr);
++        if (pa == -1) {
++            printf("%p => Invalid address\n", (void*)addr);
++        } else
++            printf("%p => %p\n", (void*)addr, (void*)pa);
++    }
++    printf("\n\n");
++
++    printf("VA TO PA for 10 pages from MAXVA\n");
++    printf("Kernel virtual address => physical address\n");
++    for (uint64 addr = maxva - PGSIZE; addr >= maxva - 10 * PGSIZE; addr -= PGSIZE){
++        uint64 pa = kva_to_pa(addr);
++        if (pa == -1) {
++            printf("%p => Invalid address\n", (void*)addr);
++        } else
++            printf("%p => %p\n", (void*)addr, (void*)pa);
++    }
++    exit(0);
++}
+diff --git a/user/p4c.c b/user/p4c.c
+new file mode 100644
+index 0000000..c502f8e
+--- /dev/null
++++ b/user/p4c.c
+@@ -0,0 +1,26 @@
++#include "kernel/types.h"
++#include "user/user.h"
++
++int main(int argc, char *argv[])
++{
++    int pid, upid;
++    uint64 t1 = uptime();
++    for(int i = 0; i < 100000; i++) {
++         pid = getpid();
++    }
++    uint64 t2 = uptime();
++    uint64 elapsed1 = t2 - t1;
++    printf("PID from getpid() : %d time-taken: %lu\n", pid, elapsed1);
++
++    uint64 t3 = uptime();
++    for(int i = 0; i < 100000; i++) {
++         upid = ugetpid();
++    }
++    uint64 t4 = uptime();
++
++    uint64 elapsed2 = t4 - t3;
++
++    printf("PID from ugetpid(): %d time-taken: %lu\n", upid, elapsed2);
++    
++    exit(0);
++}
+diff --git a/user/printf.c b/user/printf.c
+index 75546f4..f6c14b9 100644
+--- a/user/printf.c
++++ b/user/printf.c
+@@ -4,6 +4,22 @@
+ 
+ #include <stdarg.h>
+ 
++// task 4c write ugetpid()
++
++int
++ugetpid()
++{
++    const unsigned long long PGSIZE = 4096;
++    const unsigned long long MAXVA = (1L << (9 + 9 + 9 + 12 - 1));
++    const unsigned long long TRAMPOLINE = (MAXVA - PGSIZE);
++    const unsigned long long TRAPFRAME = (TRAMPOLINE - PGSIZE);
++
++    // printf("i was here for %d\n", getpid());
++    // printf("addr is: %p\n", (void*)((TRAPFRAME-PGSIZE)));
++
++    return *((int*)((TRAPFRAME-PGSIZE)+0));
++}
++
+ static char digits[] = "0123456789ABCDEF";
+ 
+ static void
+diff --git a/user/user.h b/user/user.h
+index ac84de9..36507c2 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -24,6 +24,15 @@ int getpid(void);
+ char* sys_sbrk(int,int);
+ int pause(int);
+ int uptime(void);
++int pte_valid(uint64);
++void get_pteflags(uint64);
++void print_pgdirs(void);
++uint64 va_to_pte(uint64);
++uint64 va_to_pa(uint64);
++uint64 getvasize(void);
++uint64 getpasize(void);
++uint64 kva_to_pa(uint64);
++int getlazyfaults(void);
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+@@ -47,3 +56,6 @@ void printf(const char*, ...) __attribute__ ((format (printf, 1, 2)));
+ // umalloc.c
+ void* malloc(uint);
+ void free(void*);
++
++// task 4c
++int ugetpid(void);
+\ No newline at end of file
+diff --git a/user/user.h.bak b/user/user.h.bak
+new file mode 100644
+index 0000000..c89a0ac
+--- /dev/null
++++ b/user/user.h.bak
+@@ -0,0 +1,58 @@
++#define SBRK_ERROR ((char *)-1)
++
++struct stat;
++
++int getlazyfaults(void);
++// system calls
++int fork(void);
++int exit(int) __attribute__((noreturn));
++int wait(int*);
++int pipe(int*);
++int write(int, const void*, int);
++int read(int, void*, int);
++int close(int);
++int kill(int);
++int exec(const char*, char**);
++int open(const char*, int);
++int mknod(const char*, short, short);
++int unlink(const char*);
++int fstat(int fd, struct stat*);
++int link(const char*, const char*);
++int mkdir(const char*);
++int chdir(const char*);
++int dup(int);
++int getpid(void);
++char* sys_sbrk(int,int);
++int pause(int);
++int uptime(void);
++int pte_valid(uint64);
++void get_pteflags(uint64);
++void print_pgdirs(void);
++uint64 va_to_pte(uint64);
++uint64 va_to_pa(uint64);
++uint64 getvasize(void);
++uint64 getpasize(void);
++uint64 kva_to_pa(uint64);
++
++// ulib.c
++int stat(const char*, struct stat*);
++char* strcpy(char*, const char*);
++void *memmove(void*, const void*, int);
++char* strchr(const char*, char c);
++int strcmp(const char*, const char*);
++char* gets(char*, int max);
++uint strlen(const char*);
++void* memset(void*, int, uint);
++int atoi(const char*);
++int memcmp(const void *, const void *, uint);
++void *memcpy(void *, const void *, uint);
++char* sbrk(int);
++char* sbrklazy(int);
++
++// printf.c
++void fprintf(int, const char*, ...) __attribute__ ((format (printf, 2, 3)));
++void printf(const char*, ...) __attribute__ ((format (printf, 1, 2)));
++
++// umalloc.c
++void* malloc(uint);
++void free(void*);
+diff --git a/user/usys.pl b/user/usys.pl
+index c5d4c3a..a1d234a 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -42,3 +42,12 @@ entry("getpid");
+ entry("sbrk");
+ entry("pause");
+ entry("uptime");
++entry("pte_valid");
++entry("get_pteflags");
++entry("print_pgdirs");
++entry("va_to_pte");
++entry("va_to_pa");
++entry("getvasize");
++entry("getpasize");
++entry("getlazyfaults");
++entry("kva_to_pa");
+diff --git a/user/usys.pl.bak b/user/usys.pl.bak
+new file mode 100755
+index 0000000..a1d234a
+--- /dev/null
++++ b/user/usys.pl.bak
+@@ -0,0 +1,53 @@
++#!/usr/bin/perl -w
++
++# Generate usys.S, the stubs for syscalls.
++
++print "# generated by usys.pl - do not edit\n";
++
++print "#include \"kernel/syscall.h\"\n";
++
++sub entry {
++    my $prefix = "sys_";
++    my $name = shift;
++    if ($name eq "sbrk") {
++	print ".global $prefix$name\n";
++	print "$prefix$name:\n";
++    } else {
++	print ".global $name\n";
++	print "$name:\n";
++    }
++    print " li a7, SYS_${name}\n";
++    print " ecall\n";
++    print " ret\n";
++}
++	
++entry("fork");
++entry("exit");
++entry("wait");
++entry("pipe");
++entry("read");
++entry("write");
++entry("close");
++entry("kill");
++entry("exec");
++entry("open");
++entry("mknod");
++entry("unlink");
++entry("fstat");
++entry("link");
++entry("mkdir");
++entry("chdir");
++entry("dup");
++entry("getpid");
++entry("sbrk");
++entry("pause");
++entry("uptime");
++entry("pte_valid");
++entry("get_pteflags");
++entry("print_pgdirs");
++entry("va_to_pte");
++entry("va_to_pa");
++entry("getvasize");
++entry("getpasize");
++entry("getlazyfaults");
++entry("kva_to_pa");

@@ -1,0 +1,48 @@
+1. Used `cat /proc/cpuinfo` and `lscpu`
+    a.  Architecture:                            x86_64
+        Byte Order:                              Little Endian
+        address sizes	: 39 bits physical, 48 bits virtual
+    b.  Thread(s) per core:                      1
+        Core(s) per socket:                      4
+        Socket(s):                               1
+    c.  L1d cache:                               128 KiB (4 instances)
+        L1i cache:                               128 KiB (4 instances)
+        L2 cache:                                1 MiB (4 instances)
+        L3 cache:                                6 MiB (1 instance)
+    d.  MiB Mem :   7900.2 total,    742.2 free,   1806.8 used,   5351.2 buff/cache
+        /dev/mapper/ubuntu--vg-ubuntu--lv  108G   62G   42G  60% /
+
+    e.  Using `ps -eo "stat" | grep "s" | wc -l`
+        Total 275 | R: 1 | D or s: 205 | Zombie: 0 | Idle: 70
+    f.  583409863
+2.
+    1. 2776 984 -> 6876
+    2. 2776 956 -> 10972
+    3. 2776 940 -> 6876
+    4. 2776 968 -> 6876 5404
+
+3.  6
+
+4.  All syscalls of empty are in hello. Hello additionally has lseek blah blah
+    Outputs of empty, hello are in f, g dekhlo
+
+5.  (3) /tmp/welocme to OS /tmp/CS333 /tmp/CS347
+
+6.  NAME                      MAJ:MIN RM   SIZE RO TYPE MOUNTPOINTS
+    loop0                       7:0    0     0B  0 loop 
+    loop1                       7:1    0     0B  0 loop 
+    loop2                       7:2    0     0B  0 loop 
+    loop3                       7:3    0     0B  0 loop 
+    loop4                       7:4    0     0B  0 loop 
+    loop5                       7:5    0     0B  0 loop 
+    loop6                       7:6    0     0B  0 loop 
+    loop7                       7:7    0     0B  0 loop 
+    sda                         8:0    0 111.8G  0 disk 
+    ├─sda1                      8:1    0     1M  0 part 
+    ├─sda2                      8:2    0     2G  0 part /boot
+    └─sda3                      8:3    0 109.8G  0 part 
+    └─ubuntu--vg-ubuntu--lv 253:0    0 109.8G  0 lvm  /
+
+
+================== PART 2 =============================
+First file doesnt have the magic number so BIOS does not recognize it as bootable. The second one does.
